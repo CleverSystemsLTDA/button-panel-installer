@@ -5,16 +5,28 @@ const { resolve, join } = require("path");
 const fs = require("fs");
 const { execFile, exec } = require("child_process");
 const ProgressBar = require("electron-progressbar");
+const {
+  UPDATE_CHANNEL_FILENAME,
+  resolveUpdateChannel,
+} = require("./update-channel");
+const {
+  createIdempotentLauncher,
+  registerUpdaterListeners,
+  runUpdateCheck,
+} = require("./updater-listeners");
 
 let mainWindow;
 let child = null;
 let downloadPercent = 0;
+let progressBar = null;
+let progressInterval = null;
 
 // --- INÍCIO: Constantes e Variáveis Adicionadas ---
 const extraPath = join(process.resourcesPath, "..");
 const path = join(extraPath, "application.exe");
 const updateJsonFile = join(extraPath, "update.json");
 const updateJsonBackup = join(extraPath, "update.json.backup");
+const updateChannelFile = join(extraPath, UPDATE_CHANNEL_FILENAME);
 
 // Estrutura JSON padrão para garantir que o app sempre tenha uma base
 const defaultUpdateJson = {
@@ -193,76 +205,55 @@ function checkAdminPrivileges() {
 // --- FIM: NOVAS FUNÇÕES DE FIREWALL E VERIFICAÇÃO DE ADMIN ---
 
 
-async function checkUpdate() {
-  let progressBar = new ProgressBar({
+function closeProgressBar() {
+  if (progressInterval) {
+    clearInterval(progressInterval);
+    progressInterval = null;
+  }
+  const currentBar = progressBar;
+  progressBar = null;
+  if (currentBar) {
+    try {
+      currentBar.close();
+    } catch (error) {
+      log.warn("Erro ao fechar barra de progresso:", error.message);
+    }
+  }
+}
+
+function checkUpdate() {
+  closeProgressBar();
+  downloadPercent = 0;
+
+  progressBar = new ProgressBar({
     indeterminate: false,
     text: "Baixando atualizações...",
     detail: "Aguarde",
   });
   progressBar
     .on("completed", function () {
-      progressBar.detail = "Atualização finalizada. Finalizando...";
+      if (progressBar) {
+        progressBar.detail = "Atualização finalizada. Finalizando...";
+      }
     })
     .on("aborted", function (value) {
       console.info(`aborted... ${value}`);
+      closeProgressBar();
     })
     .on("progress", function (value) {
-      progressBar.detail = `Baixado ${value.toFixed(2)}% de ${progressBar.getOptions().maxValue}%...`;
+      if (progressBar) {
+        progressBar.detail = `Baixado ${value.toFixed(2)}% de ${progressBar.getOptions().maxValue}%...`;
+      }
     });
 
-  setInterval(function () {
-    if (!progressBar.isCompleted()) {
+  progressInterval = setInterval(function () {
+    if (progressBar && progressBar.isInProgress() && !progressBar.isCompleted()) {
       progressBar.value = downloadPercent;
     }
   }, 20);
 }
 
-function updaterListeners() {
-  autoUpdater.on("update-available", (info) => {
-    const arrVersion = info.version.split('-');
-    const updateChannel = arrVersion[1];
-
-    if (updateChannel === autoUpdater.channel) {
-      log.info(`Update disponível: V${info.version}`);
-      autoUpdater.downloadUpdate();
-      checkUpdate();
-    }
-  });
-
-  autoUpdater.on("update-not-available", (info) => {
-    log.info('Update not Available');
-    if (updateJson.updatedownloaded === 1) {
-      log.info(`Alterando para disponível para download`);
-      updateJson.updatedownloaded = 0;
-      writeJson(updateJson);
-    }
-    openApplication();
-  });
-
-  autoUpdater.on("update-downloaded", () => {
-    if (updateJson.updatedownloaded === 1) {
-      log.info(`Download concluído... pronto para instalar atualização`);
-      autoUpdater.quitAndInstall(true, true);
-    }
-
-    if (updateJson.updatedownloaded === 0) {
-      log.info(`Alterando para Downloaded`);
-      updateJson.updatedownloaded = 1;
-      writeJson(updateJson);
-    }
-  });
-
-  autoUpdater.on("download-progress", (progressObj) => {
-    downloadPercent = progressObj.percent;
-  });
-
-  autoUpdater.on("error", (message) => {
-    log.error('Erro em buscar atualização:', message);
-    openApplication();
-  });
-}
-
-function openApplication() {
+const openApplication = createIdempotentLauncher(() => {
   updateJson.version = app.getVersion();
   writeJson(updateJson);
   log.info(`Abrindo Sistema ButtonPanel...`);
@@ -270,6 +261,21 @@ function openApplication() {
 
   child.on("close", (code) => {
     app.exit(0);
+  });
+}, log);
+
+function updaterListeners() {
+  registerUpdaterListeners({
+    autoUpdater,
+    getUpdateJson: () => updateJson,
+    writeJson,
+    openApplication,
+    startProgressBar: checkUpdate,
+    closeProgressBar,
+    onDownloadProgress: (progressObj) => {
+      downloadPercent = progressObj.percent;
+    },
+    logger: log,
   });
 }
 
@@ -296,12 +302,25 @@ app.whenReady().then(async () => {
   log.info('App starting...');
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
-  autoUpdater.allowDowngrade = true;
   autoUpdater.allowPrerelease = true;
-  autoUpdater.channel = 'test';
 
   log.info(`Version App: ${app.getVersion()}`);
-  log.info(`Channel: ${autoUpdater.channel}`);
+
+  // 2.x (licenciamento): v2alpha, v2beta, v2. Canal proprio para a 1.x (alpha, beta,
+  // latest) nao enxergar a 2.x; a 2.0 entra a mao, com a ativacao da licenca.
+  // Sem "-" no nome: o update-available le o canal com split('-')[1].
+  autoUpdater.channel = 'v2alpha';
+  const resolvedChannel = resolveUpdateChannel({
+    filePath: updateChannelFile,
+    defaultChannel: autoUpdater.channel,
+    appVersion: app.getVersion(),
+    logger: log,
+  });
+  autoUpdater.channel = resolvedChannel.channel;
+  // Depois do channel: o setter do channel liga allowDowngrade = true sozinho.
+  // false: uma maquina instalada a mao com uma versao nova nao pode voltar
+  // sozinha para uma versao menor do mesmo canal.
+  autoUpdater.allowDowngrade = false;
 
   // Carrega o JSON com verificação de segurança
   loadUpdateJson();
@@ -333,12 +352,12 @@ app.whenReady().then(async () => {
 
   createWindow();
   updaterListeners();
-  
-  try {
-    const resultUpdater = await autoUpdater.checkForUpdatesAndNotify();
-  } catch (error) {
-    log.error("Erro ao verificar atualizações:", error);
-    openApplication(); // Garante que a aplicação abra mesmo se a verificação falhar
-  }
+
+  await runUpdateCheck({
+    autoUpdater,
+    openApplication,
+    closeProgressBar,
+    logger: log,
+  });
 });
 // --- FIM: LÓGICA DE INICIALIZAÇÃO ATUALIZADA ---
